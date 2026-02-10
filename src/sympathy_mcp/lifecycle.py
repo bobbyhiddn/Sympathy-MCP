@@ -1,18 +1,17 @@
-"""Incus CLI wrapper functions.
+"""Incus VM lifecycle management.
 
-All VM operations shell out to the `incus` CLI and return structured results.
-Uses asyncio.create_subprocess_exec for non-blocking execution.
+These operations manage the VM itself (snapshot, restore, list, status)
+and stay as `incus` CLI commands — they're inherently incus-specific.
+
+Command execution and file operations have moved to transport.py (SSH).
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
-import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
 
 
 # ---------------------------------------------------------------------------
@@ -21,7 +20,8 @@ from pathlib import Path
 
 @dataclass
 class ExecResult:
-    """Result of running a command inside a VM."""
+    """Result of running a CLI command."""
+
     stdout: str
     stderr: str
     exit_code: int
@@ -30,9 +30,10 @@ class ExecResult:
 @dataclass
 class VMInfo:
     """Status information for a single VM/container."""
+
     name: str
     status: str  # Running, Stopped, etc.
-    type: str    # container or virtual-machine
+    type: str  # container or virtual-machine
     ipv4: str = ""
     ipv6: str = ""
     architecture: str = ""
@@ -47,7 +48,6 @@ class VMInfo:
 # Validation helpers
 # ---------------------------------------------------------------------------
 
-# Incus instance names: alphanumeric, hyphens allowed, no leading hyphen
 _VALID_NAME = re.compile(r"^[a-zA-Z][a-zA-Z0-9\-]*$")
 
 
@@ -60,25 +60,6 @@ def _validate_vm_name(name: str) -> None:
             f"Invalid VM name '{name}': must start with a letter, "
             "contain only alphanumeric characters and hyphens"
         )
-
-
-def _validate_path(path: str) -> None:
-    """Validate a file path inside a VM (basic safety checks)."""
-    if not path or not path.strip():
-        raise ValueError("Path cannot be empty")
-    if "\x00" in path:
-        raise ValueError("Path cannot contain null bytes")
-    # Normalize and check for traversal — we allow absolute paths only
-    if not path.startswith("/"):
-        raise ValueError(f"Path must be absolute (start with /): '{path}'")
-
-
-def _validate_local_path(path: str) -> None:
-    """Validate a local file path on the host."""
-    if not path or not path.strip():
-        raise ValueError("Local path cannot be empty")
-    if "\x00" in path:
-        raise ValueError("Path cannot contain null bytes")
 
 
 def _validate_snapshot_name(name: str) -> None:
@@ -99,32 +80,26 @@ def _validate_snapshot_name(name: str) -> None:
 async def _run_incus(
     *args: str,
     timeout: int = 120,
-    stdin_data: bytes | None = None,
 ) -> ExecResult:
     """Run an incus CLI command and capture output.
 
     Args:
-        *args: Arguments to pass to `incus` (e.g., "exec", "hello-test", "--", "ls")
-        timeout: Maximum seconds to wait for the command.
-        stdin_data: Optional bytes to pipe to stdin.
+        *args: Arguments to pass to `incus`.
+        timeout: Maximum seconds to wait.
 
     Returns:
         ExecResult with stdout, stderr, and exit code.
-
-    Raises:
-        TimeoutError: If the command exceeds the timeout.
-        OSError: If the incus binary is not found.
     """
     proc = await asyncio.create_subprocess_exec(
         "incus", *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        stdin=asyncio.subprocess.PIPE if stdin_data else asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.DEVNULL,
     )
 
     try:
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(input=stdin_data),
+            proc.communicate(),
             timeout=timeout,
         )
     except asyncio.TimeoutError:
@@ -142,121 +117,8 @@ async def _run_incus(
 
 
 # ---------------------------------------------------------------------------
-# VM operations
+# VM lifecycle operations (incus-specific)
 # ---------------------------------------------------------------------------
-
-async def vm_exec(
-    vm: str,
-    command: str,
-    workdir: str = "/",
-    timeout: int = 120,
-) -> ExecResult:
-    """Execute a command inside a VM/container.
-
-    Uses `incus exec <vm> --cwd <workdir> -- sh -c <command>` to run
-    the command in a shell so pipes, redirects, etc. work.
-    """
-    _validate_vm_name(vm)
-    if not command or not command.strip():
-        raise ValueError("Command cannot be empty")
-
-    return await _run_incus(
-        "exec", vm,
-        "--cwd", workdir,
-        "--", "sh", "-c", command,
-        timeout=timeout,
-    )
-
-
-async def vm_file_read(vm: str, path: str) -> str:
-    """Read a file from inside a VM/container.
-
-    Uses `incus exec <vm> -- cat <path>` for simplicity and reliability.
-    """
-    _validate_vm_name(vm)
-    _validate_path(path)
-
-    result = await _run_incus("exec", vm, "--", "cat", path)
-    if result.exit_code != 0:
-        raise RuntimeError(
-            f"Failed to read {path} from {vm}: {result.stderr.strip()}"
-        )
-    return result.stdout
-
-
-async def vm_file_write(vm: str, path: str, content: str) -> ExecResult:
-    """Write content to a file inside a VM/container.
-
-    Uses a temp file on the host + `incus file push` to handle large content
-    safely (no shell escaping issues).
-    """
-    _validate_vm_name(vm)
-    _validate_path(path)
-
-    # Write content to a temp file on the host
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".tmp", delete=False
-    ) as tmp:
-        tmp.write(content)
-        tmp_path = tmp.name
-
-    try:
-        # Push the temp file into the VM
-        result = await _run_incus(
-            "file", "push", tmp_path, f"{vm}{path}",
-        )
-        return result
-    finally:
-        # Clean up the temp file
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-
-
-async def vm_file_push(
-    vm: str,
-    local_path: str,
-    remote_path: str,
-) -> ExecResult:
-    """Push a file from the host into a VM/container.
-
-    Uses `incus file push <local> <vm><remote>`.
-    """
-    _validate_vm_name(vm)
-    _validate_local_path(local_path)
-    _validate_path(remote_path)
-
-    # Verify local file exists
-    if not Path(local_path).is_file():
-        raise FileNotFoundError(f"Local file not found: {local_path}")
-
-    return await _run_incus(
-        "file", "push", local_path, f"{vm}{remote_path}",
-    )
-
-
-async def vm_file_pull(
-    vm: str,
-    remote_path: str,
-    local_path: str,
-) -> ExecResult:
-    """Pull a file from a VM/container to the host.
-
-    Uses `incus file pull <vm><remote> <local>`.
-    """
-    _validate_vm_name(vm)
-    _validate_path(remote_path)
-    _validate_local_path(local_path)
-
-    # Ensure local directory exists
-    local_dir = Path(local_path).parent
-    local_dir.mkdir(parents=True, exist_ok=True)
-
-    return await _run_incus(
-        "file", "pull", f"{vm}{remote_path}", local_path,
-    )
-
 
 async def vm_snapshot(vm: str, name: str) -> ExecResult:
     """Create a snapshot of a VM/container.
@@ -265,7 +127,6 @@ async def vm_snapshot(vm: str, name: str) -> ExecResult:
     """
     _validate_vm_name(vm)
     _validate_snapshot_name(name)
-
     return await _run_incus("snapshot", "create", vm, name)
 
 
@@ -276,7 +137,6 @@ async def vm_restore(vm: str, snapshot: str) -> ExecResult:
     """
     _validate_vm_name(vm)
     _validate_snapshot_name(snapshot)
-
     return await _run_incus("snapshot", "restore", vm, snapshot)
 
 
@@ -366,7 +226,6 @@ async def vm_list() -> list[VMInfo]:
 
     vms: list[VMInfo] = []
     for inst in instances:
-        # Extract first global IPv4
         ipv4 = ""
         state = inst.get("state", {})
         networks = state.get("network", {})

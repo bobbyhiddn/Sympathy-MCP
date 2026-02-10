@@ -1,6 +1,12 @@
-"""Sympathy-MCP server — Incus VM operations as MCP tools.
+"""Sympathy-MCP server — VM operations as MCP tools.
 
 Sympathetic magic: the connection between puppet and puppeteer.
+
+Architecture:
+  - Command execution + file ops → SSH (transport.py)
+  - VM lifecycle (snapshot, restore, list, status) → Incus CLI (lifecycle.py)
+  - Host config → TOML file (config.py)
+
 Run with: uv run python -m sympathy_mcp.server
 Or via entry point: sympathy-mcp
 """
@@ -8,20 +14,20 @@ Or via entry point: sympathy-mcp
 from __future__ import annotations
 
 import asyncio
-import json
-import sys
-from dataclasses import asdict
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-from sympathy_mcp.incus import (
+from sympathy_mcp.transport import (
     ExecResult,
-    VMInfo,
     vm_exec as _vm_exec,
     vm_file_read as _vm_file_read,
     vm_file_write as _vm_file_write,
     vm_file_push as _vm_file_push,
     vm_file_pull as _vm_file_pull,
+)
+from sympathy_mcp.lifecycle import (
+    VMInfo,
     vm_snapshot as _vm_snapshot,
     vm_restore as _vm_restore,
     vm_status as _vm_status,
@@ -36,10 +42,11 @@ from sympathy_mcp.incus import (
 mcp = FastMCP(
     "sympathy-mcp",
     instructions=(
-        "Sympathy-MCP provides tools to operate Incus VMs and containers. "
-        "Execute commands, read/write files, push/pull files, manage snapshots, "
-        "and check VM status — all through structured tool calls instead of "
-        "freeform shell commands."
+        "Sympathy-MCP provides tools to operate remote VMs and containers. "
+        "Execute commands and transfer files via SSH, manage VM lifecycle "
+        "(snapshots, status) via Incus — all through structured tool calls "
+        "instead of freeform shell commands. "
+        "Hosts are configured in ~/.config/sympathy-mcp/hosts.toml."
     ),
 )
 
@@ -88,7 +95,7 @@ def _format_vm_info(info: VMInfo) -> str:
 
 
 # ---------------------------------------------------------------------------
-# MCP Tools
+# MCP Tools — Command Execution & File Ops (via SSH)
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
@@ -98,15 +105,15 @@ async def vm_exec(
     workdir: str = "/",
     timeout: int = 120,
 ) -> str:
-    """Execute a command inside a VM/container.
+    """Execute a command on a remote host via SSH.
 
     Runs the command via `sh -c` so shell features (pipes, redirects, etc.)
     work as expected. Captures both stdout and stderr.
 
     Args:
-        vm: Name of the VM or container.
+        vm: Name of the host (as configured in hosts.toml).
         command: Shell command to execute.
-        workdir: Working directory inside the VM (default: /).
+        workdir: Working directory on the remote host (default: /).
         timeout: Maximum seconds to wait (default: 120).
 
     Returns:
@@ -115,17 +122,17 @@ async def vm_exec(
     try:
         result = await _vm_exec(vm, command, workdir=workdir, timeout=timeout)
         return _format_exec_result(result)
-    except (ValueError, TimeoutError, RuntimeError, OSError) as e:
+    except (ValueError, KeyError, TimeoutError, RuntimeError, OSError) as e:
         return f"ERROR: {e}"
 
 
 @mcp.tool()
 async def vm_file_read(vm: str, path: str) -> str:
-    """Read a file from inside a VM/container.
+    """Read a file from a remote host via SSH.
 
     Args:
-        vm: Name of the VM or container.
-        path: Absolute path to the file inside the VM.
+        vm: Name of the host (as configured in hosts.toml).
+        path: Absolute path to the file on the remote host.
 
     Returns:
         File contents as a string, or an error message.
@@ -133,20 +140,19 @@ async def vm_file_read(vm: str, path: str) -> str:
     try:
         content = await _vm_file_read(vm, path)
         return content
-    except (ValueError, RuntimeError, OSError) as e:
+    except (ValueError, KeyError, RuntimeError, OSError) as e:
         return f"ERROR: {e}"
 
 
 @mcp.tool()
 async def vm_file_write(vm: str, path: str, content: str) -> str:
-    """Write content to a file inside a VM/container.
+    """Write content to a file on a remote host via SSH.
 
-    Handles large content safely using temp file + incus file push
-    (no shell escaping issues).
+    Handles arbitrary content safely by piping through SSH stdin.
 
     Args:
-        vm: Name of the VM or container.
-        path: Absolute path where the file should be written inside the VM.
+        vm: Name of the host (as configured in hosts.toml).
+        path: Absolute path where the file should be written.
         content: The content to write to the file.
 
     Returns:
@@ -157,7 +163,7 @@ async def vm_file_write(vm: str, path: str, content: str) -> str:
         if result.exit_code == 0:
             return f"Successfully wrote {len(content)} bytes to {vm}:{path}"
         return f"ERROR writing file: {result.stderr.strip()}"
-    except (ValueError, RuntimeError, OSError) as e:
+    except (ValueError, KeyError, RuntimeError, OSError) as e:
         return f"ERROR: {e}"
 
 
@@ -167,12 +173,12 @@ async def vm_file_push(
     local_path: str,
     remote_path: str,
 ) -> str:
-    """Push a file from the host (masternode) into a VM/container.
+    """Push a file from the local host to a remote host via SCP.
 
     Args:
-        vm: Name of the VM or container.
-        local_path: Path to the file on the host.
-        remote_path: Absolute destination path inside the VM.
+        vm: Name of the host (as configured in hosts.toml).
+        local_path: Path to the file on the local host.
+        remote_path: Absolute destination path on the remote host.
 
     Returns:
         Success confirmation or error message.
@@ -180,9 +186,9 @@ async def vm_file_push(
     try:
         result = await _vm_file_push(vm, local_path, remote_path)
         if result.exit_code == 0:
-            return f"Successfully pushed {local_path} → {vm}:{remote_path}"
+            return f"Successfully pushed {local_path} -> {vm}:{remote_path}"
         return f"ERROR pushing file: {result.stderr.strip()}"
-    except (ValueError, FileNotFoundError, RuntimeError, OSError) as e:
+    except (ValueError, KeyError, FileNotFoundError, RuntimeError, OSError) as e:
         return f"ERROR: {e}"
 
 
@@ -192,12 +198,12 @@ async def vm_file_pull(
     remote_path: str,
     local_path: str,
 ) -> str:
-    """Pull a file from a VM/container to the host (masternode).
+    """Pull a file from a remote host to the local host via SCP.
 
     Args:
-        vm: Name of the VM or container.
-        remote_path: Absolute path to the file inside the VM.
-        local_path: Destination path on the host.
+        vm: Name of the host (as configured in hosts.toml).
+        remote_path: Absolute path to the file on the remote host.
+        local_path: Destination path on the local host.
 
     Returns:
         Success confirmation or error message.
@@ -205,15 +211,19 @@ async def vm_file_pull(
     try:
         result = await _vm_file_pull(vm, remote_path, local_path)
         if result.exit_code == 0:
-            return f"Successfully pulled {vm}:{remote_path} → {local_path}"
+            return f"Successfully pulled {vm}:{remote_path} -> {local_path}"
         return f"ERROR pulling file: {result.stderr.strip()}"
-    except (ValueError, RuntimeError, OSError) as e:
+    except (ValueError, KeyError, RuntimeError, OSError) as e:
         return f"ERROR: {e}"
 
 
+# ---------------------------------------------------------------------------
+# MCP Tools — VM Lifecycle (via Incus CLI)
+# ---------------------------------------------------------------------------
+
 @mcp.tool()
 async def vm_snapshot(vm: str, name: str) -> str:
-    """Create a snapshot of a VM/container.
+    """Create a snapshot of a VM/container (Incus).
 
     Args:
         vm: Name of the VM or container.
@@ -233,7 +243,7 @@ async def vm_snapshot(vm: str, name: str) -> str:
 
 @mcp.tool()
 async def vm_restore(vm: str, snapshot: str) -> str:
-    """Restore a VM/container to a named snapshot.
+    """Restore a VM/container to a named snapshot (Incus).
 
     Args:
         vm: Name of the VM or container.
@@ -253,7 +263,7 @@ async def vm_restore(vm: str, snapshot: str) -> str:
 
 @mcp.tool()
 async def vm_status(vm: str) -> str:
-    """Get the status of a VM/container.
+    """Get the status of a VM/container (Incus).
 
     Returns state (running/stopped), IP address, resource usage,
     and available snapshots.
@@ -273,7 +283,7 @@ async def vm_status(vm: str) -> str:
 
 @mcp.tool()
 async def vm_list() -> str:
-    """List all available VMs and containers with their status.
+    """List all available VMs and containers with their status (Incus).
 
     Returns:
         Formatted list of all instances, or a message if none exist.

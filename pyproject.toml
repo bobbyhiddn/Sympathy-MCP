@@ -1,7 +1,7 @@
 [project]
 name = "sympathy-mcp"
-version = "0.1.0"
-description = "MCP server for Incus VM operations — sympathetic magic between puppet and puppeteer"
+version = "0.2.0"
+description = "MCP server for remote VM operations via SSH — sympathetic magic between puppet and puppeteer"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
